@@ -936,6 +936,19 @@
       return formatDateStr(new Date());
     }
 
+    /* 指定日に対する「次の登校日（金・土・日なら月曜、それ以外は翌日）」の日付文字列を返す */
+    function getNextSchoolDateString(baseDateStr = null) {
+      const base = baseDateStr ? new Date(baseDateStr + "T00:00:00") : new Date();
+      const day = base.getDay();
+      let daysToAdd = 1;
+      if (day === 5) daysToAdd = 3;
+      else if (day === 6) daysToAdd = 2;
+      else if (day === 0) daysToAdd = 1;
+      const next = new Date(base);
+      next.setDate(next.getDate() + daysToAdd);
+      return formatDateStr(next);
+    }
+
     /* 時間割タブ用：今日が土曜・日曜なら自動的に次の月曜日の日付を返す */
     function getDefaultScheduleDateString() {
       const d = new Date();
@@ -1013,7 +1026,7 @@
       return val === "timetableAll" ? "both" : val;
     }
 
-    /* 過去分の持ち物チェック履歴 ＆ 期限切れの期限付き課題を自動クリーンアップ */
+    /* 過去分の持ち物チェック履歴、期限切れ課題、完了済みの通常宿題を自動クリーンアップ */
     function cleanupOldData() {
       const todayStr = getTodayString();
       const keysToRemove = [];
@@ -1033,6 +1046,20 @@
       const validDueList = dueList.filter(item => item.dueDate >= todayStr);
       if (validDueList.length !== dueList.length) {
         localStorage.setItem("dueDatedHomeworks", JSON.stringify(validDueList));
+      }
+
+      // 通常宿題：完了チェック済み（completed === true）かつ提出日（targetDate）を過ぎたもののみ自動削除
+      const subjectHomeworks = getSubjectHomeworks();
+      let hwChanged = false;
+      Object.keys(subjectHomeworks).forEach(sub => {
+        const hw = subjectHomeworks[sub];
+        if (hw && hw.completed && hw.targetDate && hw.targetDate < todayStr) {
+          delete subjectHomeworks[sub];
+          hwChanged = true;
+        }
+      });
+      if (hwChanged) {
+        localStorage.setItem("subjectHomeworks", JSON.stringify(subjectHomeworks));
       }
     }
 
@@ -1222,23 +1249,8 @@
       // 1. 最上部：控えているテスト（直近予定の日付順）
       renderUpcomingTests();
 
-      // 金・土・日は次の月曜日を参照する
-      let daysToAdd = 1;
-      let isWeekendSkip = false;
-      if (todayDayOfWeek === 5) {
-        daysToAdd = 3;
-        isWeekendSkip = true;
-      } else if (todayDayOfWeek === 6) {
-        daysToAdd = 2;
-        isWeekendSkip = true;
-      } else if (todayDayOfWeek === 0) {
-        daysToAdd = 1;
-        isWeekendSkip = true;
-      }
-
-      const nextSchoolObj = new Date(todayObj);
-      nextSchoolObj.setDate(nextSchoolObj.getDate() + daysToAdd);
-      const nextSchoolStr = formatDateStr(nextSchoolObj);
+      const isWeekendSkip = (todayDayOfWeek === 5 || todayDayOfWeek === 6 || todayDayOfWeek === 0);
+      const nextSchoolStr = getNextSchoolDateString(todayStr);
 
       const hwTitleEl = document.getElementById("nextHomeworkTitle");
       if (hwTitleEl) {
@@ -1447,6 +1459,10 @@
       const subjectHomeworks = getSubjectHomeworks();
       if (subjectHomeworks[subject]) {
         subjectHomeworks[subject].completed = isChecked;
+        // 既存データでtargetDateがないものにチェックが入った場合は、翌日以降に自動消去されるよう今日を補完
+        if (isChecked && !subjectHomeworks[subject].targetDate) {
+          subjectHomeworks[subject].targetDate = getTodayString();
+        }
         localStorage.setItem("subjectHomeworks", JSON.stringify(subjectHomeworks));
       }
       renderHomeworkTab();
@@ -1471,7 +1487,6 @@
       const target = dueList.find(item => item.id === id);
       if (!target) return;
 
-      // 登録元のコマデータ（dayData）に同じ課題が残っていればクリア
       if (target.sourceKey) {
         const [dStr, pStr] = target.sourceKey.split("_");
         const dayData = JSON.parse(localStorage.getItem("dayData_" + dStr) || "{}");
@@ -1504,7 +1519,7 @@
       }
     }
 
-    /* 授業内容・宿題入力モーダル（その日のコマに入力した内容のみを表示し、別日の課題を勝手に引っ張ってこない） */
+    /* 授業内容・宿題入力モーダル */
     function openEntryModal(period, subject) {
       activePeriod = period;
       activeSubjectName = subject;
@@ -1570,7 +1585,6 @@
 
         if (hwValue) {
           if (dueDate) {
-            // 期限日指定あり：期限付き課題リストに蓄積（同じコマからの再編集なら更新、別コマなら新規追加）
             const existingIdx = dueList.findIndex(item => item.sourceKey === sourceKey);
             if (existingIdx !== -1) {
               dueList[existingIdx].subject = activeSubjectName;
@@ -1586,18 +1600,16 @@
                 sourceKey: sourceKey
               });
             }
-            // もし同じコマで直前に「期限なし宿題」として登録していたものを期限付きに変えた場合のみ、通常宿題側をクリア
             if (!prevDueDate && prevHw && subjectHomeworks[activeSubjectName]?.text === prevHw) {
               delete subjectHomeworks[activeSubjectName];
             }
           } else {
-            // 期限日指定なし：翌日締め切りの通常宿題として保存（期限付き課題リストは一切消さない）
-            subjectHomeworks[activeSubjectName] = { text: hwValue, completed: false };
-            // もし同じコマで直前に登録した期限付き課題を期限なしに変更した場合のみ、そのコマ由来の期限付き課題を削除
+            // 期限日指定なし：提出日（targetDate＝次の登校日）を記録して保存
+            const targetDate = getNextSchoolDateString(dateStr);
+            subjectHomeworks[activeSubjectName] = { text: hwValue, completed: false, targetDate: targetDate };
             dueList = dueList.filter(item => item.sourceKey !== sourceKey);
           }
         } else {
-          // 入力欄が空にされた場合：そのコマで登録していた通常宿題またはそのコマ由来の期限付き課題のみを消去（別日の課題は残す）
           if (!prevDueDate && prevHw && subjectHomeworks[activeSubjectName]?.text === prevHw) {
             delete subjectHomeworks[activeSubjectName];
           }
